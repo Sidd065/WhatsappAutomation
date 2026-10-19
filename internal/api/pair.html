@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Link WhatsApp</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#14171a; --muted:#5f6b76; --accent:#1f8f5f; --border:#dde2e7; --err:#b42318; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1214; --card:#181c1f; --fg:#e8ecef; --muted:#9aa5ae; --accent:#3fbf86; --border:#2a3035; --err:#f97066; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:440px; margin:0 auto; padding:32px 16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; }
+  h1 { font-size:1.35rem; margin:0 0 4px; }
+  .muted { color:var(--muted); font-size:.92rem; }
+  .state { display:inline-flex; align-items:center; gap:8px; font-size:.9rem; margin:12px 0 20px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .dot.ok { background:var(--accent); } .dot.warn { background:#d99a1e; }
+  #qrbox { display:flex; flex-direction:column; align-items:center; gap:10px; }
+  #qr { width:280px; max-width:100%; aspect-ratio:1; border-radius:10px; background:#fff; padding:8px; image-rendering:pixelated; }
+  button { font:inherit; border:1px solid var(--border); background:var(--card); color:var(--fg); padding:9px 14px; border-radius:9px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.6; cursor:default; }
+  input { font:inherit; width:100%; padding:9px 12px; border-radius:9px; border:1px solid var(--border); background:var(--bg); color:var(--fg); }
+  .row { display:flex; gap:8px; margin-top:8px; }
+  .code { font:600 2rem/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.12em; text-align:center; padding:14px; border:1px dashed var(--border); border-radius:10px; margin-top:12px; }
+  .err { color:var(--err); font-size:.9rem; margin-top:10px; min-height:1.2em; }
+  hr { border:none; border-top:1px solid var(--border); margin:22px 0; }
+  ol { padding-left:20px; margin:8px 0 0; } li { margin:2px 0; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>Link WhatsApp</h1>
+    <div class="muted">Pair a phone with this automation server. The session is saved, so you only do this once.</div>
+    <div class="state"><span class="dot" id="dot"></span><span id="stateText">Checking…</span></div>
+
+    <section id="linked" class="hidden">
+      <p id="whoami"></p>
+      <p class="muted">You can close this page. The link survives server restarts until you log out here or remove the device from the phone.</p>
+      <div class="row"><button id="logoutBtn">Log out</button></div>
+    </section>
+
+    <section id="pairing" class="hidden">
+      <div id="qrbox">
+        <img id="qr" alt="Pairing QR code" class="hidden">
+        <div class="muted" id="qrHint">Requesting a QR code…</div>
+        <button id="newQrBtn" class="hidden">Get a new QR code</button>
+      </div>
+      <ol class="muted">
+        <li>Open WhatsApp on your phone</li>
+        <li>Settings → Linked devices → Link a device</li>
+        <li>Scan this code</li>
+      </ol>
+      <hr>
+      <div><strong>Or link with a phone number</strong></div>
+      <div class="muted">Use this when you can't scan, for example when this page is on the same phone.</div>
+      <div class="row">
+        <input id="phone" inputmode="tel" placeholder="Country code + number, e.g. 919876543210">
+        <button id="codeBtn" class="primary">Get code</button>
+      </div>
+      <div id="codeBox" class="hidden">
+        <div class="code" id="code"></div>
+        <div class="muted" style="margin-top:8px">On the phone: Linked devices → Link a device → <em>Link with phone number instead</em>, then type this code.</div>
+      </div>
+    </section>
+    <div class="err" id="err"></div>
+  </div>
+</main>
+<script>
+const key = new URLSearchParams(location.search).get("key") || "";
+const $ = (id) => document.getElementById(id);
+let lastQR = "", pollTimer = null, logoutArmed = false;
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: { "Authorization": "Bearer " + key, ...(body ? { "Content-Type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data.error && data.error.message) || ("HTTP " + res.status));
+  return data;
+}
+
+function setState(text, cls) {
+  $("stateText").textContent = text;
+  $("dot").className = "dot " + (cls || "");
+}
+
+async function refresh() {
+  let st;
+  try { st = await api("GET", "/api/session"); }
+  catch (e) { $("err").textContent = e.message; return; }
+  $("err").textContent = st.last_error && !st.logged_in ? st.last_error : "";
+  if (st.logged_in) {
+    $("pairing").classList.add("hidden");
+    $("linked").classList.remove("hidden");
+    const who = "+" + st.phone + (st.push_name ? " (" + st.push_name + ")" : "");
+    $("whoami").textContent = "Linked to " + who + ".";
+    if (st.state === "connected") setState("Connected", "ok");
+    else setState(st.state === "connecting" ? "Connecting…" : "Reconnecting…", "warn");
+    return;
+  }
+  $("linked").classList.add("hidden");
+  $("pairing").classList.remove("hidden");
+  if (st.state === "pairing") {
+    setState("Waiting for scan", "warn");
+    if (st.pairing && st.pairing.qr_available) await loadQR();
+  } else {
+    setState("Not linked");
+    $("qr").classList.add("hidden");
+    $("qrHint").textContent = "The last QR code expired.";
+    $("newQrBtn").classList.remove("hidden");
+  }
+}
+
+async function loadQR() {
+  try {
+    const qr = await api("GET", "/api/session/qr");
+    if (qr.code !== lastQR) {
+      lastQR = qr.code;
+      $("qr").src = "data:image/png;base64," + qr.png_base64;
+    }
+    $("qr").classList.remove("hidden");
+    $("newQrBtn").classList.add("hidden");
+    const secs = Math.max(0, Math.round((new Date(qr.expires_at) - Date.now()) / 1000));
+    $("qrHint").textContent = "Refreshes automatically · current code valid " + secs + "s";
+  } catch (e) { /* QR rotating; next poll retries */ }
+}
+
+$("newQrBtn").onclick = async () => {
+  $("newQrBtn").disabled = true; $("qrHint").textContent = "Requesting a QR code…";
+  try { await api("POST", "/api/session/pair"); await refresh(); }
+  catch (e) { $("err").textContent = e.message; }
+  finally { $("newQrBtn").disabled = false; }
+};
+
+$("codeBtn").onclick = async () => {
+  const phone = $("phone").value.trim();
+  if (!phone) { $("err").textContent = "Enter the phone number with country code."; return; }
+  $("codeBtn").disabled = true; $("err").textContent = "";
+  try {
+    const res = await api("POST", "/api/session/pair/phone", { phone });
+    $("code").textContent = res.code;
+    $("codeBox").classList.remove("hidden");
+  } catch (e) { $("err").textContent = e.message; }
+  finally { $("codeBtn").disabled = false; }
+};
+
+$("logoutBtn").onclick = async () => {
+  if (!logoutArmed) {
+    logoutArmed = true;
+    $("logoutBtn").textContent = "Click again to unlink this device";
+    setTimeout(() => { logoutArmed = false; $("logoutBtn").textContent = "Log out"; }, 4000);
+    return;
+  }
+  $("logoutBtn").disabled = true;
+  try { await api("POST", "/api/session/logout"); lastQR = ""; await refresh(); }
+  catch (e) { $("err").textContent = e.message; }
+  finally { $("logoutBtn").disabled = false; logoutArmed = false; $("logoutBtn").textContent = "Log out"; }
+};
+
+async function start() {
+  try {
+    const st = await api("GET", "/api/session");
+    if (!st.logged_in && st.state !== "pairing") await api("POST", "/api/session/pair");
+  } catch (e) { $("err").textContent = e.message; }
+  await refresh();
+  pollTimer = setInterval(refresh, 2000);
+}
+start();
+</script>
+</body>
+</html>

@@ -1,0 +1,2611 @@
+openapi: 3.0.3
+info:
+  title: WhatsApp Automation API
+  version: 2.0.0
+  description: |
+    A REST API for automating one WhatsApp account. The server links to the
+    number as a **linked device** (like WhatsApp Web), so the phone keeps
+    working normally. Send any kind of message, read chats, contacts and
+    groups, and react to everything that happens through a **durable event
+    log** that you can consume with long-polling, webhooks or a live stream.
+
+    > ⚠️ This is an unofficial client built on [whatsmeow](https://github.com/tulir/whatsmeow).
+    > WhatsApp bans numbers that send spam or unsolicited bulk messages, so only
+    > message people who expect it.
+
+    ## Quick start
+
+    **1. Get the API key.** Every request (except `/healthz`) needs it. The server
+    operator finds it in `data/api_key` (or sets it with `WA_API_KEY`).
+
+    **2. Link a phone** (once). Open `/pair?key=<API key>` in a browser and scan the
+    QR code from *WhatsApp → Settings → Linked devices → Link a device*, or use
+    *Link with phone number* on that page to get an 8-character code. The link
+    survives restarts. Check it with:
+
+    ```bash
+    curl -H "Authorization: Bearer $KEY" $BASE/api/session
+    # {"state":"connected","logged_in":true,"connected":true,"phone":"919800000001",...}
+    ```
+
+    **3. Send a message.**
+
+    ```bash
+    curl -X POST $BASE/api/send/text \
+      -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+      -d '{"to": "+91 98765 43210", "text": "Hello from the API 👋"}'
+    ```
+
+    **4. Receive messages.** Register a consumer once, then long-poll it:
+
+    ```bash
+    curl -X POST $BASE/api/consumers -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+      -d '{"name": "my-bot", "types": ["message.received"], "from_me": false}'
+
+    curl "$BASE/api/events?consumer=my-bot&wait=30s" -H "Authorization: Bearer $KEY"
+    # → {"events":[{"id":42,"type":"message.received","data":{...}}],"next_cursor":42,...}
+
+    curl -X POST $BASE/api/events/ack -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+      -d '{"consumer": "my-bot", "up_to_seq": 42}'
+    ```
+
+    ## Authentication
+
+    Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+    Browser pages (`/pair`, `/docs`) and `EventSource` can't set headers, so they
+    accept `?key=<key>` in the URL instead. Avoid query keys elsewhere, because
+    URLs end up in logs. Missing or wrong keys get `401 unauthorized`.
+
+    ## Recipients
+
+    Wherever a chat or person is expected (`to`, `chat`, `{jid}`, `participants`):
+
+    | You write | Meaning |
+    |---|---|
+    | `+91 98765 43210`, `919876543210` | A phone number in international format (punctuation is ignored) |
+    | `919876543210@s.whatsapp.net`, `919876543210@c.us` | A user JID |
+    | `120363012345678901@g.us` | A group (find it with `GET /api/groups`) |
+    | `me` | Your own "Message yourself" chat |
+    | `…@lid` | A user's anonymous ID (seen in some groups) |
+
+    Phone numbers are checked against WhatsApp before sending: unknown numbers
+    fail with `422 not_on_whatsapp`. Responses use phone-number JIDs wherever
+    WhatsApp has shared the mapping. The anonymous ID shows up as `sender_lid`
+    or `alt_jid`.
+
+    ## Sending
+
+    Every `POST /api/send/*` endpoint takes `to` plus type-specific fields and
+    returns the stored message (with its WhatsApp `id`), along with any `warnings`.
+    Common options:
+
+    | Field | Effect |
+    |---|---|
+    | `reply_to` | Quote a message by ID (`reply_to_sender` if it isn't stored here) |
+    | `mentions` | Phones/JIDs to @mention. `@919876543210` in the text is detected automatically |
+    | `mention_all` | Notify every member of a group |
+    | `simulate_typing` | Show *typing…* for a moment before the message arrives |
+    | `forwarded` | Mark as forwarded |
+
+    **Media** comes from `url`, `base64` (or a `data:` URI), or a multipart `file`
+    upload. It is converted automatically: voice notes become OGG/Opus with a
+    waveform, videos become H.264 MP4, stickers become 512×512 WebP, and odd
+    image formats become JPEG.
+
+    **Retries**: add an `Idempotency-Key` header. Repeating a request with the
+    same key returns the first response instead of sending twice.
+
+    **Rate limit**: sends share a token bucket (default 60/minute, burst 10). Requests
+    wait for a slot instead of failing.
+
+    ## The event log
+
+    Everything that happens on the account is appended to a **durable, ordered
+    log**. Each entry gets an `id` that only increases. The same entries reach you
+    through every transport, so the `id` is what you dedupe on.
+
+    | Type | When | `data` |
+    |---|---|---|
+    | `message.received` | A message arrived, or you sent one from your phone (`from_me: true`) | Message |
+    | `message.sent` | A message was sent through this API | Message |
+    | `message.edited` | A message was edited | MessageEdited |
+    | `message.deleted` | A message was deleted for everyone | MessageDeleted |
+    | `reaction.changed` | Someone reacted, changed or removed a reaction | ReactionChanged |
+    | `poll.voted` | Someone voted (or changed or withdrew a vote) | PollVoted |
+    | `receipt.updated` | A message you sent was delivered, read or played | ReceiptUpdated |
+    | `group.participants_changed` | People joined, left, or were promoted or demoted | GroupParticipantsChanged |
+    | `group.updated` | Subject, description or settings changed | GroupUpdated |
+    | `group.joined` | This account created or was added to a group | GroupJoined |
+    | `session.connected` / `session.disconnected` / `session.logged_out` / `session.paired` | Connection changes | small objects |
+
+    The `data` shapes are listed under **Models**. Every event also carries `chat`,
+    `sender` and `from_me`, so filters can route without parsing `data`. Events
+    are written in the same database transaction as the state they describe,
+    before WhatsApp is told the message was received. A crash can therefore never
+    lose an event or record half of it.
+
+    **Retention.** Events are kept for `WA_MESSAGE_RETENTION` (default 24 hours).
+    They are removed earlier once every consumer has acknowledged them. With no
+    consumers, they stay for the full window.
+
+    **Live-only events.** `presence` (online/offline), `chat.presence` (typing) and
+    `message.undecryptable` are too chatty to store. They are only sent on the SSE
+    stream.
+
+    ## Consuming events
+
+    Pick whichever fits. All three read the same log.
+
+    ### 1. Named consumers (pull)
+
+    A consumer remembers how far you've got, and the server keeps its events until
+    you acknowledge them. Create it once (calling `POST /api/consumers` again only
+    updates its filters):
+
+    ```json
+    {"name": "my-bot", "types": ["message.received", "poll.voted"], "chats": ["120363012345678901@g.us"], "from_me": false}
+    ```
+
+    Filters: `types` (exact, or prefixes like `message.*`), `chats`, `senders`,
+    `from_me`. `start` chooses where a new consumer begins: `latest` (default),
+    `earliest`, or an event id.
+
+    **Cursor mode** (default; one reader). Read with
+    `GET /api/events?consumer=my-bot&wait=30s`, process the page, then
+    `POST /api/events/ack {"consumer": "my-bot", "up_to_seq": <next_cursor>}`.
+    Reads don't move the cursor, so after a crash you get the same events again.
+    Acknowledge `next_cursor` rather than the last event id. That also skips
+    events your filters don't match, so they don't hold back cleanup.
+
+    **Lease mode** (`"mode": "lease"`; many workers). Workers call
+    `POST /api/events/claim` to lease events exclusively for `lease_timeout`.
+    Each event is then either acknowledged (`/api/events/ack` with `ids`) or
+    released (`/api/events/nack`, optionally with a `delay`). Leases that expire are
+    handed out again, with `attempt` going up each time.
+
+    Delivery is **at-least-once**: make processing idempotent, keyed on the event `id`.
+
+    ### 2. Webhooks (push)
+
+    `POST /api/webhooks {"url": "...", "events": ["message.*"], "secret": "..."}`.
+    Every webhook is a consumer with a stored cursor. Each event is POSTed as JSON,
+    one at a time and in order. Any 2xx response counts as success. On failure, the
+    same event is retried with backoff (2 s, 10 s, 30 s, 1 min, 2 min, 5 min, then
+    every 10 min) until it leaves the log, and retries continue across restarts.
+    `GET /api/webhooks` shows each webhook's state (`delivering`, `idle`,
+    `retrying`, `disabled`), backlog and last error. `POST /api/webhooks/{id}/replay`
+    resends from any event id still in the log.
+
+    Each delivery has the headers `X-Event-ID`, `X-Event-Type`, `X-Delivery-Attempt`,
+    `X-Timestamp`, and `X-Signature-256` when a secret is set. Verify the signature:
+
+    ```python
+    import hmac, hashlib
+    def verify(secret: bytes, headers, body: bytes) -> bool:
+        expected = "sha256=" + hmac.new(secret, headers["X-Timestamp"].encode() + b"." + body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, headers["X-Signature-256"])
+    ```
+
+    ```javascript
+    const crypto = require("crypto");
+    function verify(secret, headers, rawBody) {
+      const expected = "sha256=" + crypto.createHmac("sha256", secret)
+        .update(headers["x-timestamp"] + "." + rawBody).digest("hex");
+      const got = headers["x-signature-256"] || "";
+      return got.length === expected.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(got));
+    }
+    ```
+
+    ### 3. Server-Sent Events (stream)
+
+    `GET /api/events/stream?types=message.*` streams events as they happen, each
+    with `id:` set to the event id. Browsers resume automatically: `EventSource`
+    sends `Last-Event-ID` when it reconnects, and the server replays what was
+    missed. Other clients pass `?after=<id>`.
+
+    ```javascript
+    const es = new EventSource(`/api/events/stream?key=${KEY}&types=message.received`);
+    es.addEventListener("message.received", (e) => console.log(JSON.parse(e.data)));
+    ```
+
+    ## Recipes
+
+    **An echo bot in Python** (cursor consumer, long-polling):
+
+    ```python
+    import requests
+    BASE, KEY = "https://example.com", "…"
+    H = {"Authorization": f"Bearer {KEY}"}
+    requests.post(f"{BASE}/api/consumers", headers=H,
+                  json={"name": "echo", "types": ["message.received"], "from_me": False})
+    while True:
+        page = requests.get(f"{BASE}/api/events", headers=H,
+                            params={"consumer": "echo", "wait": "60s"}, timeout=90).json()
+        for ev in page["events"]:
+            msg = ev["data"]
+            if msg["type"] == "text":
+                requests.post(f"{BASE}/api/send/text", headers={**H, "Idempotency-Key": f"echo-{ev['id']}"},
+                              json={"to": msg["chat"], "text": f"You said: {msg['text']}", "reply_to": msg["id"]})
+        requests.post(f"{BASE}/api/events/ack", headers=H,
+                      json={"consumer": "echo", "up_to_seq": page["next_cursor"]})
+    ```
+
+    The `Idempotency-Key` makes a retried reply safe: if the bot crashes after
+    sending but before acknowledging, the reprocessed event doesn't reply twice.
+
+    **A worker pool** (lease consumer): create it with `"mode": "lease"`. Then each
+    worker loops `claim → process → ack` (or `nack` with a delay on a temporary
+    failure).
+
+    **Announce to a group and notify everyone:**
+    `POST /api/send/text {"to": "<group jid>", "text": "Standup in 5 minutes", "mention_all": true}`
+
+    **Run a poll and read the result:** `POST /api/send/poll`, watch for
+    `poll.voted` events, or read the tally with `GET /api/polls/{id}`.
+
+    ## Errors
+
+    Errors look like `{"error": {"code": "...", "message": "..."}}`:
+
+    | HTTP | `code` | Meaning |
+    |---|---|---|
+    | 400 | `bad_request` | Invalid input (the message says what) |
+    | 401 | `unauthorized` | Missing or wrong API key |
+    | 403 | `whatsapp_forbidden` / `forbidden` | Not allowed, e.g. not a group admin, or blocked by privacy settings |
+    | 404 | `not_found` / `message_not_found` / `no_media` | Unknown resource, or the message is no longer stored |
+    | 409 | `not_logged_in` / `already_logged_in` | Pair a phone first / log out first |
+    | 410 | `media_expired` | WhatsApp no longer has the attachment |
+    | 413 | `too_large` | Upload over `WA_MAX_UPLOAD_SIZE` |
+    | 422 | `not_on_whatsapp` / `whatsapp_rejected` | Number isn't on WhatsApp / WhatsApp refused the request |
+    | 429 | `whatsapp_rate_limited` | WhatsApp is throttling this account |
+    | 503 | `not_connected` | Temporarily disconnected; retry shortly |
+    | 504 | `timeout` | WhatsApp didn't answer in time |
+
+    ## Limits
+
+    - Long-polls (`wait`) are capped at 90 s, below Cloudflare's 100 s proxy timeout.
+    - Messages can be edited for 15 minutes after sending.
+    - Uploads are limited to `WA_MAX_UPLOAD_SIZE` (default 100 MB). Through
+      Cloudflare, request bodies are also capped at 100 MB.
+    - Messages, reactions, receipts and events are kept for `WA_MESSAGE_RETENTION`
+      (default 24 h). Poll definitions are kept for 30 days, so late votes still resolve.
+servers:
+  - url: __SERVER_URL__
+    description: This server
+security:
+  - bearerAuth: []
+  - apiKeyHeader: []
+tags:
+  - name: Session
+    description: |
+      Link a phone and check the connection. A linked session is saved on disk
+      and restored automatically on restart. Pairing is easiest from the
+      `/pair?key=<API key>` page, which shows a live QR code and a "link with phone
+      number" option.
+  - name: Sending
+    description: |
+      Send any kind of message. All endpoints accept JSON. The media endpoints
+      also accept `multipart/form-data`, with the file in a part named `file` and
+      the other fields as form fields (lists comma-separated). Each successful
+      send also appends a `message.sent` event.
+  - name: Messages
+    description: |
+      Messages this server has seen (incoming, sent from your phone, and sent
+      through the API) are stored for the retention window. Use them to look
+      things up, download attachments, reply, react, edit, delete, forward or vote.
+      To *react* to new activity, read the event log rather than polling here.
+  - name: Events
+    description: |
+      Read the durable event log: long-poll with a named consumer, claim
+      events for a worker pool, or stream them as Server-Sent Events. See
+      *Consuming events* in the introduction.
+  - name: Consumers
+    description: |
+      Named readers of the event log. Each has its own filters and acknowledged
+      position. **Cursor** consumers have one reader that acknowledges "up to"
+      a position. **Lease** consumers let competing workers claim, ack and nack
+      individual events.
+  - name: Webhooks
+    description: |
+      Push delivery of the event log to your HTTP endpoints. Delivery is
+      ordered and signed, and retried for the whole retention window. Each
+      webhook keeps its position across restarts.
+  - name: Chats
+    description: |
+      Every chat with its metadata: name, last message, unread count,
+      archived, pinned or muted state, disappearing timer and group summary. The
+      list starts from the history WhatsApp sends when a phone is linked, plus
+      every message since.
+  - name: Contacts
+    description: Address book, number checks, profile pictures, business profiles and blocking.
+  - name: Groups
+    description: Create and manage groups, members, invite links and join requests.
+  - name: Polls
+    description: Poll definitions and live tallies (votes are decrypted automatically).
+  - name: Profile
+    description: Your own name, "About" text and online presence.
+
+paths:
+  /healthz:
+    get:
+      tags: [Session]
+      summary: Liveness probe
+      description: The only endpoint that works without an API key.
+      security: []
+      responses:
+        "200":
+          description: The server is up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  state: { $ref: "#/components/schemas/SessionState" }
+              example: { ok: true, state: connected }
+
+  /api/server:
+    get:
+      tags: [Session]
+      summary: Server version, session, storage stats and settings
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+              example:
+                version: 2.0.0
+                uptime_seconds: 3600
+                session: { state: connected, logged_in: true, connected: true, phone: "919800000001" }
+                store: { messages: 120, events: 342, event_head: 342, oldest_event: 1, consumers: 2, retention: 24h0m0s }
+                ffmpeg: true
+
+  /api/session:
+    get:
+      tags: [Session]
+      summary: Session status
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionStatus" }
+
+  /api/session/pair:
+    post:
+      tags: [Session]
+      summary: Start pairing with a QR code
+      description: |
+        Opens a pairing connection if none is active and returns the current QR
+        code. Codes rotate about every 20 s, and the attempt ends after ~160 s
+        without a scan (call again for a fresh one).
+      responses:
+        "200":
+          description: QR code
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QRCode" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /api/session/pair/phone:
+    post:
+      tags: [Session]
+      summary: Pair with a phone number (8-character code)
+      description: |
+        Returns a code to type into the phone under *Linked devices → Link a
+        device → Link with phone number instead*. Useful when you can't scan a QR
+        code, e.g. when this is open on the phone itself.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone: { type: string, description: International format with country code }
+            example: { phone: "919800000001" }
+      responses:
+        "200":
+          description: Pairing code
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code: { type: string }
+                  instructions: { type: string }
+              example: { code: ABCD-EFGH, instructions: "On the phone: WhatsApp > Settings > Linked devices > ..." }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /api/session/qr:
+    get:
+      tags: [Session]
+      summary: Current pairing QR code
+      description: Starts pairing if no phone is linked. `?format=png` returns the image itself.
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, png] }
+      responses:
+        "200":
+          description: QR code
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QRCode" }
+            image/png:
+              schema: { type: string, format: binary }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/session/logout:
+    post:
+      tags: [Session]
+      summary: Unlink this device from the WhatsApp account
+      description: The phone stays logged in; only this server's link is removed. Pair again to reconnect.
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /api/session/reconnect:
+    post:
+      tags: [Session]
+      summary: Drop and re-establish the connection
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/session/presence:
+    put:
+      tags: [Profile]
+      summary: Appear online or offline
+      description: |
+        `available` makes the account show as online. The phone then mutes its
+        notifications, but you start receiving typing and presence events.
+        `unavailable` is the default.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [available, unavailable] }
+            example: { state: available }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/profile:
+    get:
+      tags: [Profile]
+      summary: Your profile
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+              example: { jid: "919800000001@s.whatsapp.net", phone: "919800000001", push_name: Acme Support, about: Available, devices: 2 }
+
+  /api/profile/name:
+    put:
+      tags: [Profile]
+      summary: Set the name others see
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 25 }
+            example: { name: Support Bot }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/profile/about:
+    put:
+      tags: [Profile]
+      summary: Set the "About" text
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, maxLength: 139 }
+            example: { text: Automated replies 24/7 }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/send/text:
+    post:
+      tags: [Sending]
+      summary: Send a text message
+      description: |
+        URLs get a link preview (title, description and thumbnail) unless
+        `link_preview` is false. `@<phone number>` tokens become mentions
+        automatically.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/SendCommon"
+                - type: object
+                  required: [text]
+                  properties:
+                    text: { type: string }
+                    link_preview: { type: boolean, default: true }
+            examples:
+              simple:
+                summary: Plain text
+                value: { to: "+91 98765 43210", text: "Your order #1234 has shipped 📦" }
+              reply:
+                summary: Reply with a mention
+                value: { to: "120363012345678901@g.us", text: "@919876543210 done ✅", reply_to: "3EB0C767D82B0D9B3A3F" }
+              typing:
+                summary: Look human
+                value: { to: "919876543210", text: "Let me check that for you…", simulate_typing: true }
+      responses: &sent
+        "200": { $ref: "#/components/responses/Sent" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /api/send/image:
+    post:
+      tags: [Sending]
+      summary: Send an image
+      description: |
+        JPEG and PNG are sent as-is. WebP, BMP and TIFF are converted to JPEG, and
+        animated GIFs are sent as looping GIF videos. Images larger than 4096 px are
+        downscaled.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/video:
+    post:
+      tags: [Sending]
+      summary: Send a video
+      description: Anything that isn't H.264/AAC MP4 is converted with ffmpeg. Set `gif` for a silent looping GIF.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/audio:
+    post:
+      tags: [Sending]
+      summary: Send an audio file
+      description: Plays as an audio attachment. Set `voice` (or use `/api/send/voice`) for a voice note.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/voice:
+    post:
+      tags: [Sending]
+      summary: Send a voice note
+      description: Any audio (MP3, WAV, M4A, …) is converted to OGG/Opus with a waveform, so it looks like a native voice message.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/document:
+    post:
+      tags: [Sending]
+      summary: Send a file as a document
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/sticker:
+    post:
+      tags: [Sending]
+      summary: Send a sticker
+      description: Images are converted to 512×512 WebP stickers. GIFs and short videos become animated stickers.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/media:
+    post:
+      tags: [Sending]
+      summary: Send any file (type picked from its MIME type)
+      description: Images, videos and audio are sent as such, WebP as a sticker, and anything else as a document.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody: { $ref: "#/components/requestBodies/Media" }
+      responses: *sent
+
+  /api/send/location:
+    post:
+      tags: [Sending]
+      summary: Send a location pin
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/SendCommon"
+                - type: object
+                  required: [latitude, longitude]
+                  properties:
+                    latitude: { type: number }
+                    longitude: { type: number }
+                    name: { type: string }
+                    address: { type: string }
+                    url: { type: string }
+            example: { to: "919876543210", latitude: 19.076, longitude: 72.8777, name: Office, address: "Mumbai, Maharashtra" }
+      responses: *sent
+
+  /api/send/contact:
+    post:
+      tags: [Sending]
+      summary: Send contact cards
+      description: Send `contacts` for several cards, or `name` plus `phone` for one. A raw `vcard` works too.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/SendCommon"
+                - type: object
+                  properties:
+                    contacts:
+                      type: array
+                      items: { $ref: "#/components/schemas/ContactInput" }
+                    name: { type: string }
+                    phone: { type: string }
+                    organization: { type: string }
+                    email: { type: string }
+                    vcard: { type: string }
+            example: { to: "919876543210", name: Support Desk, phone: "+91 22 1234 5678", organization: ACME }
+      responses: *sent
+
+  /api/send/poll:
+    post:
+      tags: [Sending]
+      summary: Send a poll
+      description: Votes arrive as `poll.voted` events. `GET /api/polls/{id}` shows the live tally.
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/SendCommon"
+                - type: object
+                  required: [question, options]
+                  properties:
+                    question: { type: string }
+                    options: { type: array, minItems: 2, maxItems: 12, items: { type: string } }
+                    multiple_answers: { type: boolean, default: false }
+            example: { to: "120363012345678901@g.us", question: "Lunch today?", options: [Pizza, Thali, Skip] }
+      responses: *sent
+
+  /api/status/text:
+    post:
+      tags: [Sending]
+      summary: Post a text status (story)
+      description: Visible to your contacts according to your status privacy settings.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string }
+                background_color: { type: string, description: "#RRGGBB or #AARRGGBB" }
+                font: { type: integer, minimum: 0, maximum: 10 }
+            example: { text: Closed for Diwali 🪔, background_color: "#1E6E4F" }
+      responses: *sent
+
+  /api/status/media:
+    post:
+      tags: [Sending]
+      summary: Post an image or video status (story)
+      requestBody: { $ref: "#/components/requestBodies/StatusMedia" }
+      responses: *sent
+
+  /api/messages:
+    get:
+      tags: [Messages]
+      summary: Query stored messages
+      description: |
+        Newest first by default. Page with `cursor=<next_cursor>`. Only real
+        messages are stored here. Reactions, edits, deletions and votes are
+        applied to the messages they refer to and appear as events.
+      parameters:
+        - { $ref: "#/components/parameters/ChatFilter" }
+        - name: sender
+          in: query
+          description: Sender phone/JID (comma-separated for several)
+          schema: { type: string }
+        - name: type
+          in: query
+          description: Message types, comma-separated (e.g. `image,video`)
+          schema: { type: string }
+        - name: from_me
+          in: query
+          schema: { type: boolean }
+        - { $ref: "#/components/parameters/Cursor" }
+        - name: since
+          in: query
+          description: RFC 3339, unix time, or a duration such as `15m` (meaning that long ago)
+          schema: { type: string }
+        - name: until
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          description: Text search
+          schema: { type: string }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Raw" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageList" }
+
+  /api/messages/{id}:
+    get:
+      tags: [Messages]
+      summary: Get one message
+      parameters:
+        - { $ref: "#/components/parameters/MessageID" }
+        - { $ref: "#/components/parameters/Raw" }
+        - name: chat
+          in: query
+          description: Only needed if two chats used the same message ID
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Message" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/messages/{id}/media:
+    get:
+      tags: [Messages]
+      summary: Download a message's attachment
+      description: Fetched from WhatsApp on first request (or on arrival with `WA_AUTO_DOWNLOAD_MEDIA`), then cached until the message expires.
+      parameters:
+        - { $ref: "#/components/parameters/MessageID" }
+        - name: download
+          in: query
+          description: Send as an attachment instead of inline
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: The file
+          content:
+            "*/*":
+              schema: { type: string, format: binary }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+
+  /api/messages/{id}/receipts:
+    get:
+      tags: [Messages]
+      summary: Who received or read a message you sent
+      parameters: [{ $ref: "#/components/parameters/MessageID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message_id: { type: string }
+                  status: { type: string }
+                  receipts:
+                    type: array
+                    items: { $ref: "#/components/schemas/Receipt" }
+
+  /api/messages/{id}/react:
+    post:
+      tags: [Messages]
+      summary: React to a message
+      description: An empty `emoji` removes your reaction. Appends a `reaction.changed` event.
+      parameters: [{ $ref: "#/components/parameters/MessageID" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/MessageRef"
+                - type: object
+                  required: [emoji]
+                  properties:
+                    emoji: { type: string }
+            example: { emoji: "👍" }
+      responses: &action
+        "200": { $ref: "#/components/responses/Action" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/messages/{id}/edit:
+    post:
+      tags: [Messages]
+      summary: Edit your message (text or caption, within 15 minutes)
+      description: Appends a `message.edited` event.
+      parameters: [{ $ref: "#/components/parameters/MessageID" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/MessageRef"
+                - type: object
+                  required: [text]
+                  properties:
+                    text: { type: string }
+            example: { text: "Corrected: the meeting is at 4 pm" }
+      responses: *action
+
+  /api/messages/{id}/revoke:
+    post:
+      tags: [Messages]
+      summary: Delete a message for everyone
+      description: Works for your own messages, and for others' messages in groups where you are admin. Appends a `message.deleted` event.
+      parameters: [{ $ref: "#/components/parameters/MessageID" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageRef" }
+      responses: *action
+
+  /api/messages/{id}/forward:
+    post:
+      tags: [Messages]
+      summary: Forward a stored message
+      parameters: [{ $ref: "#/components/parameters/MessageID" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/SendCommon"
+                - type: object
+                  properties:
+                    chat: { type: string, description: Chat of the original (only to disambiguate) }
+            example: { to: "120363012345678901@g.us" }
+      responses: *sent
+
+  /api/messages/{id}/read:
+    post:
+      tags: [Messages]
+      summary: Mark a message as read (blue ticks)
+      parameters: [{ $ref: "#/components/parameters/MessageID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  marked: { type: integer }
+
+  /api/messages/{id}/vote:
+    post:
+      tags: [Polls]
+      summary: Vote in a poll
+      description: An empty list withdraws your vote. Appends a `poll.voted` event.
+      parameters: [{ $ref: "#/components/parameters/MessageID" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/MessageRef"
+                - type: object
+                  required: [options]
+                  properties:
+                    options: { type: array, items: { type: string } }
+            example: { options: [Thali] }
+      responses: *action
+
+  /api/polls/{id}:
+    get:
+      tags: [Polls]
+      summary: Poll definition and live tally
+      parameters: [{ $ref: "#/components/parameters/MessageID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  poll: { type: object }
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        option: { type: string }
+                        votes: { type: integer }
+                        voters: { type: array, items: { type: string } }
+                  total_voters: { type: integer }
+              example:
+                poll: { id: 3EB03029C07DD9B93C176B, question: "Lunch today?", options: [Pizza, Thali, Skip], selectable_count: 1 }
+                results:
+                  - { option: Pizza, votes: 0, voters: [] }
+                  - { option: Thali, votes: 2, voters: ["919876543210@s.whatsapp.net", "919800000002@s.whatsapp.net"] }
+                  - { option: Skip, votes: 0, voters: [] }
+                total_voters: 2
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/events:
+    get:
+      tags: [Events]
+      summary: Read the event log (long-polling)
+      description: |
+        **As a consumer** (`?consumer=my-bot`): returns events after the
+        consumer's acknowledged position that match its filters. Reading doesn't
+        move the position. Acknowledge with `POST /api/events/ack` once processed.
+
+        **Ad hoc** (`?after=<id>` plus optional filters): handy for scripts and
+        debugging. Pass the returned `next_cursor` as `after` next time.
+
+        With `wait`, the request is held open until at least one event is available
+        or the wait elapses (max 90 s). Then an empty page comes back.
+      parameters:
+        - name: consumer
+          in: query
+          description: Name of a cursor-mode consumer
+          schema: { type: string }
+        - name: after
+          in: query
+          description: Ad-hoc reads only. Return events with a larger id.
+          schema: { type: integer }
+        - name: types
+          in: query
+          description: Ad-hoc reads only. Comma-separated types or prefixes (`message.*`).
+          schema: { type: string }
+        - { $ref: "#/components/parameters/ChatFilter" }
+        - name: sender
+          in: query
+          description: Ad-hoc reads only
+          schema: { type: string }
+        - name: from_me
+          in: query
+          description: Ad-hoc reads only
+          schema: { type: boolean }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Wait" }
+      responses:
+        "200":
+          description: A page of events
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/events/types:
+    get:
+      tags: [Events]
+      summary: List event types
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  log: { type: array, items: { type: string } }
+                  live: { type: array, items: { type: string } }
+
+  /api/events/{id}:
+    get:
+      tags: [Events]
+      summary: Get one event
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Event" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/events/ack:
+    post:
+      tags: [Events]
+      summary: Acknowledge processed events
+      description: |
+        **Cursor consumers** send `up_to_seq`, usually the `next_cursor` of the
+        page just processed. Everything up to it counts as done. The position only
+        moves forward.
+
+        **Lease consumers** send the `ids` of the events they finished. The
+        position advances past every event that is now acknowledged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consumer]
+              properties:
+                consumer: { type: string }
+                up_to_seq: { type: integer }
+                ids: { type: array, items: { type: integer } }
+            examples:
+              cursor:
+                summary: Cursor consumer
+                value: { consumer: my-bot, up_to_seq: 42 }
+              lease:
+                summary: Lease consumer
+                value: { consumer: workers, ids: [40, 41] }
+      responses:
+        "200":
+          description: Acknowledged
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  consumer: { type: string }
+                  cursor: { type: integer, description: The consumer's new position }
+                  acked: { type: integer }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /api/events/claim:
+    post:
+      tags: [Events]
+      summary: Claim events (lease consumers)
+      description: |
+        Leases up to `limit` events that no other worker holds. Unless they are
+        acknowledged or released first, they are handed out again once
+        `lease_timeout` (default: the consumer's) passes. Each event's `attempt`
+        counts deliveries. With `wait`, the call long-polls like `GET /api/events`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consumer]
+              properties:
+                consumer: { type: string }
+                limit: { type: integer, default: 10, maximum: 1000 }
+                wait: { type: string, example: 30s }
+                lease_timeout: { type: string, example: 2m }
+            example: { consumer: workers, limit: 5, wait: 30s }
+      responses:
+        "200":
+          description: Claimed events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  consumer: { type: string }
+                  events:
+                    type: array
+                    items: { $ref: "#/components/schemas/Event" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /api/events/nack:
+    post:
+      tags: [Events]
+      summary: Release claimed events for redelivery (lease consumers)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consumer, ids]
+              properties:
+                consumer: { type: string }
+                ids: { type: array, items: { type: integer } }
+                delay: { type: string, description: "Redeliver after this long (default: immediately)", example: 1m }
+            example: { consumer: workers, ids: [41], delay: 30s }
+      responses:
+        "200":
+          description: Released
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  consumer: { type: string }
+                  released: { type: integer }
+
+  /api/events/stream:
+    get:
+      tags: [Events]
+      summary: Stream events (Server-Sent Events)
+      description: |
+        Streams log events as they happen, each with `id:` set to the event id.
+        Live-only events (`presence`, `chat.presence`, `message.undecryptable`) are
+        interleaved without an id. A comment heartbeat is sent every 25 s.
+
+        **Resuming**: browsers send `Last-Event-ID` automatically when
+        `EventSource` reconnects. Other clients pass `?after=<id>`. Without either,
+        the stream starts at the current end of the log. Browsers authenticate
+        with `?key=<API key>`.
+      parameters:
+        - name: types
+          in: query
+          description: Comma-separated types or prefixes, including live-only types (default all)
+          schema: { type: string }
+        - { $ref: "#/components/parameters/ChatFilter" }
+        - name: after
+          in: query
+          description: Resume after this event id
+          schema: { type: integer }
+        - name: Last-Event-ID
+          in: header
+          description: Resume after this event id (sent by EventSource on reconnect)
+          schema: { type: string }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                id: 42
+                event: message.received
+                data: {"id":42,"type":"message.received","timestamp":"2026-10-19T18:20:01+05:30","chat":"919876543210@s.whatsapp.net","sender":"919876543210@s.whatsapp.net","from_me":false,"data":{"id":"3A..","type":"text","text":"hi"}}
+
+  /api/consumers:
+    get:
+      tags: [Consumers]
+      summary: List consumers with their backlog
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  consumers:
+                    type: array
+                    items: { $ref: "#/components/schemas/Consumer" }
+                  head: { type: integer, description: Id of the newest event in the log }
+    post:
+      tags: [Consumers]
+      summary: Create a consumer (or update its filters)
+      description: |
+        Calling this again for an existing consumer updates its filters and mode
+        and keeps its position, so workers can safely register on every start.
+        To rewind, delete the consumer and create it again with `start`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, description: "1-64 characters: letters, digits, `.`, `_`, `-`" }
+                mode: { type: string, enum: [cursor, lease], default: cursor }
+                types: { type: array, items: { type: string }, description: "Event types or prefixes; empty = all" }
+                chats: { type: array, items: { type: string } }
+                senders: { type: array, items: { type: string } }
+                from_me: { type: boolean }
+                lease_timeout: { type: string, description: "Lease mode: default lease length (default 1m)" }
+                start:
+                  description: "Where a new consumer begins: `latest` (default), `earliest`, or an event id"
+                  oneOf:
+                    - type: string
+                    - type: integer
+            examples:
+              bot:
+                summary: Incoming messages from one group
+                value: { name: group-bot, types: [message.received], chats: ["120363012345678901@g.us"], from_me: false }
+              workers:
+                summary: Worker pool
+                value: { name: workers, mode: lease, types: [message.received, poll.voted], lease_timeout: 2m }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Consumer" }
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Consumer" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /api/consumers/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Consumers]
+      summary: Get a consumer
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Consumer" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Consumers]
+      summary: Delete a consumer
+      description: Its unacknowledged events no longer hold back cleanup.
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/webhooks:
+    get:
+      tags: [Webhooks]
+      summary: List webhooks with delivery state
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhooks:
+                    type: array
+                    items: { $ref: "#/components/schemas/Webhook" }
+    post:
+      tags: [Webhooks]
+      summary: Register a webhook
+      description: |
+        By default only events appended from now on are delivered. Use
+        `"start": "earliest"` (or an event id) to also deliver what's already in
+        the log.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string }
+                events: { type: array, items: { type: string }, default: ["*"] }
+                chats: { type: array, items: { type: string } }
+                senders: { type: array, items: { type: string } }
+                from_me: { type: boolean }
+                secret: { type: string, description: Signs each delivery (X-Signature-256) }
+                enabled: { type: boolean, default: true }
+                start:
+                  oneOf:
+                    - type: string
+                    - type: integer
+            example: { url: "https://example.com/hooks/whatsapp", events: [message.received, poll.voted], secret: change-me }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Webhook" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /api/webhooks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Webhooks]
+      summary: Get a webhook
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Webhook" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Webhooks]
+      summary: Update a webhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url: { type: string }
+                events: { type: array, items: { type: string } }
+                chats: { type: array, items: { type: string } }
+                senders: { type: array, items: { type: string } }
+                from_me: { type: boolean }
+                secret: { type: string }
+                enabled: { type: boolean }
+            example: { enabled: false }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Webhook" }
+    delete:
+      tags: [Webhooks]
+      summary: Delete a webhook
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/webhooks/{id}/test:
+    post:
+      tags: [Webhooks]
+      summary: Send a test delivery now
+      description: Sends a synthetic `webhook.test` event (not from the log) and reports the endpoint's answer.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  status: { type: integer }
+                  error: { type: string }
+
+  /api/webhooks/{id}/replay:
+    post:
+      tags: [Webhooks]
+      summary: Redeliver events from an id
+      description: |
+        Moves the webhook back so every matching event with id ≥ `from_seq`
+        that is still in the log is delivered again (in order). This also
+        clears its retry state.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from_seq]
+              properties:
+                from_seq: { type: integer }
+            example: { from_seq: 120 }
+      responses:
+        "200":
+          description: Replay scheduled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhook: { $ref: "#/components/schemas/Webhook" }
+                  oldest_available_seq: { type: integer }
+                  note: { type: string }
+
+  /api/chats:
+    get:
+      tags: [Chats]
+      summary: List chats (pinned first, then most recent)
+      parameters:
+        - name: type
+          in: query
+          description: "user, group, broadcast, newsletter, status (comma-separated)"
+          schema: { type: string }
+        - name: unread
+          in: query
+          schema: { type: boolean }
+        - name: archived
+          in: query
+          schema: { type: boolean }
+        - name: pinned
+          in: query
+          schema: { type: boolean }
+        - name: q
+          in: query
+          description: Search by name or JID
+          schema: { type: string }
+        - { $ref: "#/components/parameters/Limit" }
+        - name: offset
+          in: query
+          schema: { type: integer }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  chats:
+                    type: array
+                    items: { $ref: "#/components/schemas/Chat" }
+                  total: { type: integer }
+                  offset: { type: integer }
+                  limit: { type: integer }
+
+  /api/chats/{jid}:
+    get:
+      tags: [Chats]
+      summary: One chat (with live group details for groups)
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  chat: { $ref: "#/components/schemas/Chat" }
+                  group: { $ref: "#/components/schemas/Group" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/chats/{jid}/messages:
+    get:
+      tags: [Chats]
+      summary: Stored messages of a chat (newest first)
+      parameters:
+        - { $ref: "#/components/parameters/JID" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: from_me
+          in: query
+          schema: { type: boolean }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Raw" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageList" }
+
+  /api/chats/{jid}/read:
+    post:
+      tags: [Chats]
+      summary: Mark a chat as read
+      description: Sends read receipts for stored incoming messages and marks the chat read on your other devices.
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  marked: { type: integer }
+
+  /api/chats/{jid}/presence:
+    post:
+      tags: [Chats]
+      summary: Show "typing…" or "recording audio…"
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [typing, recording, paused] }
+            example: { state: typing }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/chats/{jid}/archive:
+    put:
+      tags: [Chats]
+      summary: Archive or unarchive
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [archived]
+              properties:
+                archived: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/chats/{jid}/pin:
+    put:
+      tags: [Chats]
+      summary: Pin or unpin
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pinned]
+              properties:
+                pinned: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/chats/{jid}/mute:
+    put:
+      tags: [Chats]
+      summary: Mute or unmute
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [muted]
+              properties:
+                muted: { type: boolean }
+                duration: { type: string, description: "Like 8h or 7d. Omit to mute forever." }
+            example: { muted: true, duration: 8h }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/chats/{jid}/disappearing:
+    put:
+      tags: [Chats]
+      summary: Set the disappearing-messages timer
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [timer]
+              properties:
+                timer: { type: string, enum: ["off", "24h", "7d", "90d"] }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/contacts:
+    get:
+      tags: [Contacts]
+      summary: Contacts
+      description: The address book synced from the phone, plus people seen in chats.
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: address_book
+          in: query
+          description: "`true` = only saved contacts"
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+
+  /api/contacts/check:
+    post:
+      tags: [Contacts]
+      summary: Check which numbers are on WhatsApp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phones]
+              properties:
+                phones: { type: array, maxItems: 500, items: { type: string } }
+            example: { phones: ["+91 98765 43210", "+1 555 000 0000"] }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        query: { type: string }
+                        on_whatsapp: { type: boolean }
+                        jid: { type: string }
+                        lid: { type: string }
+                        verified_business_name: { type: string }
+
+  /api/contacts/{jid}:
+    get:
+      tags: [Contacts]
+      summary: Contact details (names, about, devices, business name)
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+
+  /api/contacts/{jid}/picture:
+    get:
+      tags: [Contacts]
+      summary: Profile picture of a user or group
+      parameters:
+        - { $ref: "#/components/parameters/JID" }
+        - name: preview
+          in: query
+          description: Thumbnail instead of full size
+          schema: { type: boolean }
+        - name: format
+          in: query
+          description: "`image` streams the picture itself"
+          schema: { type: string, enum: [json, image] }
+      responses:
+        "200":
+          description: Picture URL (or the image)
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /api/contacts/{jid}/business:
+    get:
+      tags: [Contacts]
+      summary: Business profile
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+
+  /api/contacts/{jid}/block:
+    put:
+      tags: [Contacts]
+      summary: Block or unblock
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [blocked]
+              properties:
+                blocked: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/contacts/{jid}/subscribe-presence:
+    post:
+      tags: [Contacts]
+      summary: Receive online/offline events for a contact
+      description: Requires being online (`PUT /api/session/presence`). Events arrive on the SSE stream as `presence`.
+      parameters: [{ $ref: "#/components/parameters/JID" }]
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/blocklist:
+    get:
+      tags: [Contacts]
+      summary: Blocked users
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+
+  /api/groups:
+    get:
+      tags: [Groups]
+      summary: Joined groups (live from WhatsApp)
+      parameters:
+        - name: participants
+          in: query
+          description: Include member lists
+          schema: { type: boolean }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  groups:
+                    type: array
+                    items: { $ref: "#/components/schemas/Group" }
+                  total: { type: integer }
+    post:
+      tags: [Groups]
+      summary: Create a group
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                participants: { type: array, items: { type: string } }
+            example: { name: Project Phoenix, participants: ["919876543210"] }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+
+  /api/groups/join:
+    post:
+      tags: [Groups]
+      summary: Join with an invite link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [invite]
+              properties:
+                invite: { type: string }
+            example: { invite: "https://chat.whatsapp.com/AbCdEf123456" }
+      responses:
+        "200":
+          description: Joined
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  jid: { type: string }
+
+  /api/groups/invite-info:
+    get:
+      tags: [Groups]
+      summary: Preview a group from its invite link
+      parameters:
+        - name: invite
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+
+  /api/groups/{jid}:
+    get:
+      tags: [Groups]
+      summary: Group details with members
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+
+  /api/groups/{jid}/name:
+    put:
+      tags: [Groups]
+      summary: Rename
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/groups/{jid}/description:
+    put:
+      tags: [Groups]
+      summary: Set or clear the description
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [description]
+              properties:
+                description: { type: string, description: Empty string clears it }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/groups/{jid}/photo:
+    put:
+      tags: [Groups]
+      summary: Set or remove the group photo
+      description: The image is cropped to a square JPEG.
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url: { type: string }
+                base64: { type: string }
+                remove: { type: boolean }
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/groups/{jid}/settings:
+    put:
+      tags: [Groups]
+      summary: Change settings
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                announce: { type: boolean, description: Only admins can send messages }
+                locked: { type: boolean, description: Only admins can edit group info }
+                join_approval: { type: boolean, description: Admins approve new members }
+                member_add_mode: { type: string, enum: [admins, all] }
+            example: { announce: true }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/groups/{jid}/participants:
+    post:
+      tags: [Groups]
+      summary: Add, remove, promote or demote members
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, participants]
+              properties:
+                action: { type: string, enum: [add, remove, promote, demote] }
+                participants: { type: array, items: { type: string } }
+            example: { action: add, participants: ["919876543210"] }
+      responses:
+        "200":
+          description: Per-member outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  succeeded: { type: array, items: { type: string } }
+                  failed:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        jid: { type: string }
+                        error_code: { type: integer }
+                        invite_code: { type: string, description: "Privacy settings prevented adding them, so an invite was created instead" }
+
+  /api/groups/{jid}/invite-link:
+    get:
+      tags: [Groups]
+      summary: Get (or reset) the invite link
+      parameters:
+        - { $ref: "#/components/parameters/GroupJID" }
+        - name: reset
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  link: { type: string }
+                  code: { type: string }
+
+  /api/groups/{jid}/leave:
+    post:
+      tags: [Groups]
+      summary: Leave the group
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+  /api/groups/{jid}/requests:
+    get:
+      tags: [Groups]
+      summary: Pending join requests
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object }
+    post:
+      tags: [Groups]
+      summary: Approve or reject join requests
+      parameters: [{ $ref: "#/components/parameters/GroupJID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, participants]
+              properties:
+                action: { type: string, enum: [approve, reject] }
+                participants: { type: array, items: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/OK" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: "`Authorization: Bearer <API key>`"
+    apiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: "`X-API-Key: <API key>`"
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: Repeating a request with the same key returns the first response instead of doing it again (keys are remembered for the retention window).
+      schema: { type: string, maxLength: 200 }
+    MessageID:
+      name: id
+      in: path
+      required: true
+      description: WhatsApp message ID
+      schema: { type: string }
+    JID:
+      name: jid
+      in: path
+      required: true
+      description: Phone number or JID
+      schema: { type: string }
+    GroupJID:
+      name: jid
+      in: path
+      required: true
+      schema: { type: string, example: "120363012345678901@g.us" }
+    ChatFilter:
+      name: chat
+      in: query
+      description: Chat phone/JID (comma-separated for several)
+      schema: { type: string }
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` from the previous page"
+      schema: { type: integer }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, default: 100, maximum: 1000 }
+    Order:
+      name: order
+      in: query
+      schema: { type: string, enum: [desc, asc], default: desc }
+    Raw:
+      name: raw
+      in: query
+      description: Include the raw WhatsApp protobuf content as JSON
+      schema: { type: boolean }
+    Wait:
+      name: wait
+      in: query
+      description: Long-poll for up to this long when nothing is available (e.g. `30s`, max 90 s)
+      schema: { type: string }
+
+  requestBodies:
+    Media:
+      required: true
+      description: |
+        Provide the media as `url`, `base64` (or a `data:` URI), or a multipart
+        `file`. Multipart form fields use the same names as the JSON fields.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SendMedia" }
+          examples:
+            url:
+              summary: From a URL, with a caption
+              value: { to: "919876543210", url: "https://picsum.photos/800/600", caption: Here's the photo }
+            base64:
+              summary: Base64 document
+              value: { to: "120363012345678901@g.us", base64: "data:text/csv;base64,bmFtZSxzY29yZQphbGljZSwxMAo=", filename: scores.csv }
+        multipart/form-data:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/SendMedia"
+              - type: object
+                properties:
+                  file: { type: string, format: binary }
+    StatusMedia:
+      required: true
+      description: |
+        Provide the image or video as `url`, `base64` (or a `data:` URI), or a
+        multipart `file`. A status goes to your contacts, so there is no `to`.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/StatusMedia" }
+          example: { url: "https://picsum.photos/1080/1920", caption: New menu this week }
+        multipart/form-data:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/StatusMedia"
+              - type: object
+                properties:
+                  file: { type: string, format: binary }
+
+  responses:
+    OK:
+      description: OK
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              ok: { type: boolean }
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: bad_request, message: "text is required" } }
+    Sent:
+      description: Sent
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SendResult" }
+    Action:
+      description: Done
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ActionResult" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+
+    SessionState:
+      type: string
+      enum: [logged_out, pairing, connecting, connected, disconnected]
+
+    SessionStatus:
+      type: object
+      properties:
+        state: { $ref: "#/components/schemas/SessionState" }
+        logged_in: { type: boolean }
+        connected: { type: boolean }
+        jid: { type: string }
+        lid: { type: string }
+        phone: { type: string }
+        push_name: { type: string }
+        platform: { type: string }
+        connected_since: { type: string, format: date-time }
+        pairing:
+          type: object
+          properties:
+            qr_available: { type: boolean }
+            qr_expires_at: { type: string, format: date-time }
+            pair_code: { type: string }
+        last_error: { type: string }
+
+    QRCode:
+      type: object
+      properties:
+        code: { type: string, description: Raw QR payload }
+        png_base64: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    SendCommon:
+      type: object
+      required: [to]
+      properties:
+        to: { type: string, description: "Phone number, JID, group JID, or `me`" }
+        reply_to: { type: string, description: ID of a message to quote }
+        reply_to_sender: { type: string, description: "Sender of the quoted message when it isn't stored here (`me` for yours)" }
+        mentions: { type: array, items: { type: string }, description: "Phones/JIDs to mention" }
+        mention_all: { type: boolean, description: "Notify every member of a group" }
+        simulate_typing: { type: boolean }
+        forwarded: { type: boolean }
+
+    SendMedia:
+      allOf:
+        - $ref: "#/components/schemas/SendCommon"
+        - type: object
+          properties:
+            url: { type: string }
+            base64: { type: string }
+            mime_type: { type: string, description: Override MIME type detection }
+            filename: { type: string }
+            caption: { type: string }
+            view_once: { type: boolean, description: "Images, videos and voice notes only" }
+            gif: { type: boolean, description: "Video: loop as a GIF" }
+            voice: { type: boolean, description: "Audio: send as a voice note" }
+
+    StatusMedia:
+      type: object
+      description: A status goes to your contacts, so it has no `to`.
+      properties:
+        url: { type: string }
+        base64: { type: string }
+        mime_type: { type: string, description: Override MIME type detection }
+        filename: { type: string }
+        caption: { type: string }
+
+    ContactInput:
+      type: object
+      properties:
+        name: { type: string }
+        phone: { type: string }
+        phones: { type: array, items: { type: string } }
+        organization: { type: string }
+        email: { type: string }
+        vcard: { type: string }
+
+    MessageRef:
+      type: object
+      description: Only needed when the target message is no longer stored here.
+      properties:
+        chat: { type: string }
+        sender: { type: string, description: "`me` for your own messages" }
+
+    SendResult:
+      type: object
+      properties:
+        message: { $ref: "#/components/schemas/Message" }
+        warnings: { type: array, items: { type: string } }
+
+    ActionResult:
+      type: object
+      properties:
+        id: { type: string, description: WhatsApp ID of the reaction/edit/deletion/vote that was sent }
+        timestamp: { type: string, format: date-time }
+        event_id: { type: integer, description: Id of the resulting event in the log }
+        message: { $ref: "#/components/schemas/Message" }
+
+    MessageList:
+      type: object
+      properties:
+        messages:
+          type: array
+          items: { $ref: "#/components/schemas/Message" }
+        count: { type: integer }
+        has_more: { type: boolean }
+        next_cursor: { type: integer, description: Pass as `cursor` for the next page }
+        order: { type: string, enum: [asc, desc] }
+
+    Message:
+      type: object
+      description: A stored message, which is also the `data` of `message.received` and `message.sent` events.
+      properties:
+        id: { type: string, description: WhatsApp message ID }
+        chat: { type: string }
+        chat_type: { type: string, enum: [user, group, broadcast, status, newsletter] }
+        chat_name: { type: string }
+        sender: { type: string }
+        sender_phone: { type: string }
+        sender_lid: { type: string }
+        sender_name: { type: string, description: The sender's WhatsApp display name }
+        from_me: { type: boolean }
+        timestamp: { type: string, format: date-time }
+        type:
+          type: string
+          enum: [text, image, video, audio, voice, document, sticker, location, live_location, contact, poll, button_reply, event, unknown]
+        subtype: { type: string, description: "Extra detail, e.g. video_note or group_invite. For unknown types, the raw protobuf field name." }
+        text: { type: string, description: Text or caption }
+        media: { $ref: "#/components/schemas/Media" }
+        location:
+          type: object
+          properties:
+            latitude: { type: number }
+            longitude: { type: number }
+            name: { type: string }
+            address: { type: string }
+            url: { type: string }
+            live: { type: boolean }
+        contacts:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              phones: { type: array, items: { type: string } }
+              vcard: { type: string }
+        poll:
+          type: object
+          properties:
+            question: { type: string }
+            options: { type: array, items: { type: string } }
+            selectable_count: { type: integer, description: "0 = any number" }
+        quoted:
+          type: object
+          description: Set when the message is a reply
+          properties:
+            id: { type: string }
+            sender: { type: string }
+            type: { type: string }
+            text: { type: string }
+        mentions: { type: array, items: { type: string } }
+        is_forwarded: { type: boolean }
+        is_view_once: { type: boolean }
+        status: { type: string, enum: [sent, delivered, read, played, failed], description: Your outgoing messages only }
+        edited: { type: boolean }
+        revoked: { type: boolean, description: Deleted for everyone (content removed) }
+        reactions:
+          type: array
+          items:
+            type: object
+            properties:
+              sender: { type: string }
+              emoji: { type: string }
+              at: { type: string, format: date-time }
+        source: { type: string, enum: [whatsapp, history, api] }
+        received_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        raw: { type: object, description: "Raw protobuf content (with `?raw=true`)" }
+      example:
+        id: 3A2108CA9FFC5EDCEEDB
+        chat: "120363012345678901@g.us"
+        chat_type: group
+        chat_name: Test group
+        sender: "919876543210@s.whatsapp.net"
+        sender_phone: "919876543210"
+        sender_name: Asha
+        from_me: false
+        timestamp: "2026-10-19T18:12:44+05:30"
+        type: text
+        text: The mention worked
+        quoted: { id: 3EB0F8514B2B2F6A9D8E01, sender: "919800000001@s.whatsapp.net", type: text, text: "Test 6: hello …" }
+        source: whatsapp
+        received_at: "2026-10-19T18:12:45+05:30"
+        expires_at: "2026-10-20T18:12:45+05:30"
+
+    Media:
+      type: object
+      properties:
+        mime_type: { type: string }
+        file_name: { type: string }
+        size: { type: integer }
+        width: { type: integer }
+        height: { type: integer }
+        duration_seconds: { type: integer }
+        page_count: { type: integer }
+        sha256: { type: string }
+        gif: { type: boolean }
+        animated: { type: boolean }
+        url: { type: string, description: "Download path (`/api/messages/{id}/media`)" }
+        downloaded: { type: boolean, description: Already cached on the server }
+
+    Receipt:
+      type: object
+      properties:
+        participant: { type: string }
+        status: { type: string, enum: [delivered, read, played] }
+        at: { type: string, format: date-time }
+
+    Event:
+      type: object
+      description: |
+        One entry of the event log, identical across the events API, webhooks
+        and SSE. `data` depends on `type` (see the table in the introduction).
+      properties:
+        id: { type: integer, description: "Log sequence number: unique, only increases; dedupe on it" }
+        type: { type: string }
+        timestamp: { type: string, format: date-time, description: When the event was recorded }
+        chat: { type: string }
+        sender: { type: string, description: "Who caused the event (sender, reactor, voter, reader, admin)" }
+        from_me: { type: boolean }
+        data: { type: object }
+        attempt: { type: integer, description: Lease mode only. How many times this event has been handed out. }
+        lease_expires_at: { type: string, format: date-time, description: Lease mode only }
+      example:
+        id: 42
+        type: reaction.changed
+        timestamp: "2026-10-19T18:30:00+05:30"
+        chat: "919876543210@s.whatsapp.net"
+        sender: "919876543210@s.whatsapp.net"
+        from_me: false
+        data: { message_id: 3EB09E6ED75DD112AE6959, chat: "919876543210@s.whatsapp.net", sender: "919876543210@s.whatsapp.net", emoji: "❤️", removed: false, message_sender: "919800000001@s.whatsapp.net", reacted_at: "2026-10-19T18:30:00+05:30" }
+
+    EventPage:
+      type: object
+      properties:
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/Event" }
+        next_cursor: { type: integer, description: "How far the log was scanned. Acknowledge it, or pass it as `after`." }
+        has_more: { type: boolean }
+        consumer: { type: string }
+
+    MessageEdited:
+      type: object
+      description: "`data` of message.edited"
+      properties:
+        message_id: { type: string }
+        chat: { type: string }
+        sender: { type: string }
+        new_text: { type: string }
+        edited_at: { type: string, format: date-time }
+        message: { $ref: "#/components/schemas/Message" }
+
+    MessageDeleted:
+      type: object
+      description: "`data` of message.deleted"
+      properties:
+        message_id: { type: string }
+        chat: { type: string }
+        sender: { type: string, description: Who deleted it }
+        message_sender: { type: string }
+        by_admin: { type: boolean }
+        deleted_at: { type: string, format: date-time }
+
+    ReactionChanged:
+      type: object
+      description: "`data` of reaction.changed"
+      properties:
+        message_id: { type: string }
+        chat: { type: string }
+        sender: { type: string }
+        emoji: { type: string }
+        removed: { type: boolean }
+        message_sender: { type: string }
+        reacted_at: { type: string, format: date-time }
+
+    PollVoted:
+      type: object
+      description: "`data` of poll.voted. An empty selection means the vote was withdrawn."
+      properties:
+        poll_id: { type: string }
+        chat: { type: string }
+        voter: { type: string }
+        question: { type: string }
+        selected_options: { type: array, items: { type: string } }
+        unknown_option_hashes: { type: array, items: { type: string } }
+        voted_at: { type: string, format: date-time }
+
+    ReceiptUpdated:
+      type: object
+      description: "`data` of receipt.updated"
+      properties:
+        chat: { type: string }
+        message_ids: { type: array, items: { type: string } }
+        status: { type: string, enum: [delivered, read, played] }
+        participant: { type: string }
+        at: { type: string, format: date-time }
+
+    GroupParticipantsChanged:
+      type: object
+      description: "`data` of group.participants_changed"
+      properties:
+        group: { type: string }
+        action: { type: string, enum: [join, leave, promote, demote] }
+        participants: { type: array, items: { type: string } }
+        actor: { type: string }
+        reason: { type: string, description: "`invite` when someone joined with a link" }
+        at: { type: string, format: date-time }
+
+    GroupUpdated:
+      type: object
+      description: "`data` of group.updated. Only changed fields are set."
+      properties:
+        group: { type: string }
+        actor: { type: string }
+        at: { type: string, format: date-time }
+        changes:
+          type: object
+          properties:
+            subject: { type: string }
+            description: { type: string }
+            announce: { type: boolean }
+            locked: { type: boolean }
+            join_approval: { type: boolean }
+            ephemeral_seconds: { type: integer }
+            invite_link_reset: { type: boolean }
+            deleted: { type: boolean }
+            suspended: { type: boolean }
+
+    GroupJoined:
+      type: object
+      description: "`data` of group.joined"
+      properties:
+        group: { type: string }
+        name: { type: string }
+        action: { type: string, enum: [created, added, joined_via_link] }
+        actor: { type: string }
+        at: { type: string, format: date-time }
+
+    Consumer:
+      type: object
+      properties:
+        name: { type: string }
+        kind: { type: string, enum: [api, webhook] }
+        mode: { type: string, enum: [cursor, lease] }
+        types: { type: array, items: { type: string } }
+        chats: { type: array, items: { type: string } }
+        senders: { type: array, items: { type: string } }
+        from_me: { type: boolean }
+        lease_timeout_seconds: { type: number }
+        cursor: { type: integer, description: Every matching event up to this id is acknowledged }
+        pending: { type: integer, description: Matching events not acknowledged yet }
+        in_flight: { type: integer, description: Lease mode only. Events currently leased. }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        last_ack_at: { type: string, format: date-time }
+        last_read_at: { type: string, format: date-time }
+
+    Webhook:
+      type: object
+      properties:
+        id: { type: string }
+        url: { type: string }
+        events: { type: array, items: { type: string } }
+        chats: { type: array, items: { type: string } }
+        senders: { type: array, items: { type: string } }
+        from_me: { type: boolean }
+        has_secret: { type: boolean }
+        enabled: { type: boolean }
+        from_env: { type: boolean, description: Configured by WA_WEBHOOK_URL (read-only here) }
+        created_at: { type: string, format: date-time }
+        status:
+          type: object
+          properties:
+            state: { type: string, enum: [delivering, idle, retrying, disabled] }
+            cursor: { type: integer, description: Last delivered (or skipped) event id }
+            pending: { type: integer }
+            consecutive_failures: { type: integer }
+            failing_event_id: { type: integer }
+            last_status_code: { type: integer }
+            last_error: { type: string }
+            last_attempt_at: { type: string, format: date-time }
+            last_success_at: { type: string, format: date-time }
+            next_retry_at: { type: string, format: date-time }
+
+    Chat:
+      type: object
+      properties:
+        jid: { type: string }
+        alt_jid: { type: string, description: "The chat's LID, when known" }
+        type: { type: string, enum: [user, group, broadcast, status, newsletter] }
+        name: { type: string }
+        phone: { type: string }
+        last_message_at: { type: string, format: date-time }
+        last_message:
+          type: object
+          properties:
+            id: { type: string }
+            type: { type: string }
+            preview: { type: string }
+            from_me: { type: boolean }
+            sender: { type: string }
+        unread_count: { type: integer }
+        archived: { type: boolean }
+        pinned: { type: boolean }
+        muted_until: { type: string, format: date-time }
+        ephemeral_seconds: { type: integer }
+        read_only: { type: boolean }
+        group:
+          type: object
+          properties:
+            topic: { type: string }
+            participant_count: { type: integer }
+            is_admin: { type: boolean }
+            announce: { type: boolean }
+            locked: { type: boolean }
+            is_community: { type: boolean }
+            parent_jid: { type: string }
+        updated_at: { type: string, format: date-time }
+
+    Group:
+      type: object
+      properties:
+        jid: { type: string }
+        name: { type: string }
+        topic: { type: string }
+        owner: { type: string }
+        created_at: { type: string, format: date-time }
+        participant_count: { type: integer }
+        is_admin: { type: boolean }
+        announce: { type: boolean }
+        locked: { type: boolean }
+        join_approval: { type: boolean }
+        member_add_mode: { type: string }
+        ephemeral_seconds: { type: integer }
+        is_community: { type: boolean }
+        parent_jid: { type: string }
+        addressing_mode: { type: string }
+        participants:
+          type: array
+          items:
+            type: object
+            properties:
+              jid: { type: string }
+              phone: { type: string }
+              lid: { type: string }
+              name: { type: string }
+              is_admin: { type: boolean }
+              is_super_admin: { type: boolean }

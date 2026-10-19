@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>WhatsApp Automation API · Swagger UI</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css">
+<style>
+  body { margin: 0; background: #fafafa; }
+  .topbar { display: none; }
+  /* The spec URL carries the API key; don't print it on the page. */
+  .swagger-ui .info hgroup.main a { display: none; }
+  .hint { font: 14px/1.5 system-ui, sans-serif; max-width: 1460px; margin: 0 auto; padding: 12px 20px 0; color: #3b4151; }
+</style>
+</head>
+<body>
+<div class="hint">Requests from this page use the API key in the address bar (or click <strong>Authorize</strong>). The guide-style docs are at <a id="guide" href="/docs">/docs</a>.</div>
+<div id="swagger-ui"></div>
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js" crossorigin></script>
+<script>
+  const key = new URLSearchParams(location.search).get("key") || "";
+  const q = key ? "?key=" + encodeURIComponent(key) : "";
+  document.getElementById("guide").href = "/docs" + q;
+  window.ui = SwaggerUIBundle({
+    url: "/openapi.yaml" + q,
+    dom_id: "#swagger-ui",
+    deepLinking: true,
+    tryItOutEnabled: true,
+    docExpansion: "none",
+    defaultModelsExpandDepth: 0,
+    onComplete: () => { if (key) window.ui.preauthorizeApiKey("apiKeyHeader", key); },
+  });
+</script>
+</body>
+</html>

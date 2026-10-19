@@ -1,0 +1,28 @@
+services:
+  whatsapp:
+    build: .
+    container_name: whatsapp-automation
+    restart: unless-stopped
+    # Run as your host user so the bind-mounted ./data stays readable/writable.
+    user: "${WA_UID:-1000}:${WA_GID:-1000}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      WA_DATA_DIR: /data
+      # The tunnel shares this container's network, so localhost:8081 reaches
+      # the server from cloudflared without publishing it on the LAN.
+      WA_LISTEN_ADDR: ":8081"
+    ports:
+      - "127.0.0.1:8081:8081" # local access; the public route is the tunnel
+    volumes:
+      - ./data:/data
+
+  # Publishes the API at the tunnel's hostname (token from .env).
+  tunnel:
+    image: cloudflare/cloudflared:2026.10.0
+    restart: unless-stopped
+    network_mode: "service:whatsapp"
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - whatsapp

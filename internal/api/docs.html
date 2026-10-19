@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>WhatsApp Automation API</title>
+<style>
+  body { margin: 0; }
+  .alt { position: fixed; right: 14px; bottom: 12px; z-index: 1000; font: 12px/1.4 system-ui, sans-serif;
+         background: rgba(127,127,127,.12); padding: 4px 9px; border-radius: 6px; }
+  .alt a { color: inherit; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div class="alt"><a id="swagger" href="/docs/swagger">Classic Swagger UI</a></div>
+<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.72.4/dist/browser/standalone.js" crossorigin></script>
+<script>
+  const key = new URLSearchParams(location.search).get("key") || "";
+  const q = key ? "?key=" + encodeURIComponent(key) : "";
+  document.getElementById("swagger").href = "/docs/swagger" + q;
+  Scalar.createApiReference("#app", {
+    url: "/openapi.yaml" + q,
+    // Send "try it" requests straight to this server, never through a proxy.
+    proxyUrl: "",
+    telemetry: false,
+    withDefaultFonts: false,
+    hideClientButton: false,
+    defaultOpenAllTags: false,
+    metaData: { title: "WhatsApp Automation API" },
+    authentication: key ? {
+      preferredSecurityScheme: "apiKeyHeader",
+      securitySchemes: { apiKeyHeader: { value: key } },
+    } : undefined,
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Calls the WhatsApp Automation API.
+#
+#   wa METHOD PATH [JSON_BODY | @file.json | ''] [extra curl args...]
+#
+#   wa GET /api/session
+#   wa POST /api/send/text '{"to": "919876543210", "text": "hi"}' -H 'Idempotency-Key: greet-1'
+#   wa POST /api/send/image '' -F to=919876543210 -F file=@photo.jpg
+#   wa GET /api/messages/<id>/media -o file.bin
+#
+# The base URL comes from WA_API_URL and the key from WA_API_KEY. The response
+# body goes to stdout and "HTTP <status>" to stderr. Exits non-zero on HTTP
+# errors (when curl supports --fail-with-body, i.e. 7.76+).
+set -euo pipefail
+
+: "${WA_API_URL:?set WA_API_URL to the server base URL}"
+: "${WA_API_KEY:?set WA_API_KEY to the API key}"
+if [ $# -lt 2 ]; then
+  echo "usage: wa METHOD PATH [JSON_BODY | @file.json | ''] [extra curl args...]" >&2
+  exit 2
+fi
+
+method=$1 path=$2
+shift 2
+case $path in /*) ;; *) path=/$path ;; esac
+
+args=(-sS -X "$method" -w '%{stderr}HTTP %{http_code}\n')
+if curl --fail-with-body --version >/dev/null 2>&1; then
+  args+=(--fail-with-body)
+fi
+if [ $# -gt 0 ]; then
+  if [ -n "$1" ]; then
+    args+=(-H "Content-Type: application/json" --data-binary "$1")
+  fi
+  shift
+fi
+
+# The key is passed as a header file so it never appears in the process list.
+exec curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$WA_API_KEY") "$@" "${WA_API_URL%/}$path"

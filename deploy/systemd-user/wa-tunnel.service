@@ -1,0 +1,15 @@
+# Cloudflare Tunnel publishing the server (token from .env); see waserver.service.
+[Unit]
+Description=Cloudflare Tunnel for the WhatsApp automation server
+After=network-online.target waserver.service
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/WhatsappAutomation
+ExecStart=%h/WhatsappAutomation/scripts/tunnel.sh
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

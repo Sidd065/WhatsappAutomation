@@ -1,0 +1,23 @@
+# User-level service (no root needed). %h is your home directory; adjust the
+# paths if the repo is not cloned to ~/WhatsappAutomation.
+#   cp deploy/systemd-user/*.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now waserver wa-tunnel
+#   journalctl --user -u waserver -f
+# Settings come from .env in WorkingDirectory. With `loginctl enable-linger`
+# the services keep running while you're logged out.
+[Unit]
+Description=WhatsApp automation server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/WhatsappAutomation
+ExecStart=%h/WhatsappAutomation/bin/waserver
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
