@@ -152,6 +152,11 @@ scripts/tunnel.sh    runs cloudflared with the token from .env
   - Output prefers phone-number JIDs when the mapping is known, with the LID
     in `sender_lid` / `alt_jid`.
   - `IsOnWhatsApp` returns the LID as `JID`, so use `resp.PhoneNumber`.
+- **Stay active.** `newClient` sets `UnifiedSessionInterval` and `keepActive`
+  re-sends the `unified_session` ping daily. Without it WhatsApp's "Last
+  active" for the device stays at the pairing time (sends don't count) and the
+  device is logged out for inactivity after about five weeks. If a whatsmeow
+  upgrade changes `DangerousInternals().SendUnifiedSession`, keep a daily ping.
 
 ## Conventions
 

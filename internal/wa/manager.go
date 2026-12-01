@@ -35,6 +35,15 @@ const (
 	StateDisconnected = "disconnected" // session exists, socket is down (auto-reconnect in progress)
 )
 
+// activeInterval is how often this linked device tells WhatsApp it is in use,
+// with the unified_session ping that official clients send while open.
+// WhatsApp's "Last active" for a linked device only moves on that ping:
+// whatsmeow sends it when pairing and when presence becomes available, and
+// sending messages doesn't count. With WA_PRESENCE=unavailable nothing else
+// refreshes it, so WhatsApp logs the device out for inactivity about five
+// weeks after pairing.
+const activeInterval = 24 * time.Hour
+
 var (
 	ErrNotLoggedIn     = errors.New("not logged in: pair a phone first (see /pair or POST /api/session/pair)")
 	ErrNotConnected    = errors.New("not connected to WhatsApp right now (reconnecting); try again shortly")
@@ -57,6 +66,7 @@ type Manager struct {
 	lastError      string
 	connectedSince time.Time
 	handlers       []EventHandler
+	keepActiveOnce sync.Once
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -140,6 +150,9 @@ func (m *Manager) newClient(device *store.Device) *whatsmeow.Client {
 	cli.EnableDecryptedEventBuffer = true
 	cli.UseRetryMessageStore = true
 	cli.AutomaticMessageRerequestFromPhone = true
+	// Send the unified_session ping on every (re)connect, at most once per
+	// activeInterval; keepActive covers connections that stay up for days.
+	cli.UnifiedSessionInterval = activeInterval
 	cli.BackgroundEventCtx = m.ctx
 	cli.AddEventHandlerWithSuccessStatus(m.dispatch)
 	return cli
@@ -191,6 +204,7 @@ func (m *Manager) OwnLID() types.JID {
 }
 
 func (m *Manager) Start() error {
+	m.keepActiveOnce.Do(func() { go m.keepActive() })
 	cli := m.Client()
 	if cli.Store.ID == nil {
 		m.log.Info().Msg("No WhatsApp session yet. Open /pair in a browser or call POST /api/session/pair to link a phone.")
@@ -511,6 +525,28 @@ func (m *Manager) afterConnect() {
 		}
 		if err := cli.SendPresence(m.ctx, p); err != nil {
 			m.log.Debug().Err(err).Msg("Sending initial presence failed")
+		}
+	}
+}
+
+// keepActive repeats the unified_session ping while a connection stays up:
+// whatsmeow only sends it on connect. The library skips the send until
+// activeInterval has passed since the last one, so checking hourly is cheap
+// and keeps "Last active" at most about a day old.
+func (m *Manager) keepActive() {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-t.C:
+			if cli := m.Client(); cli.IsConnected() && cli.IsLoggedIn() {
+				// DangerousInternals is the only way to send the ping without
+				// marking the account online, which SendPresence(available) does.
+				//lint:ignore SA1019 whatsmeow has no public API for this
+				cli.DangerousInternals().SendUnifiedSession(true)
+			}
 		}
 	}
 }

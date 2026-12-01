@@ -207,6 +207,14 @@ but you receive typing and presence updates.
   anonymous ID (`…@lid`). The server maps these to phone numbers whenever
   WhatsApp shares the mapping. The LID is still available as `sender_lid` /
   `alt_jid`.
+- **Staying linked:** WhatsApp logs out a linked device it considers
+  inactive (here about five weeks after pairing), and sending messages doesn't
+  count as activity. The "Last active" time under Linked devices only moves
+  when the device sends a `unified_session` ping, which official clients send
+  while open. The server sends one on every connect and at least once a day,
+  without going online, so `WA_PRESENCE=unavailable` is safe long term. To
+  check, open WhatsApp → Linked devices: "Last active" should be within the
+  last day.
 - **Updates:** WhatsApp changes its protocol regularly. If the logs say the
   client is outdated, update whatsmeow
   (`go get go.mau.fi/whatsmeow@latest && go build ./...`).
