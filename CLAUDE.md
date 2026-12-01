@@ -29,7 +29,7 @@ go test ./internal/api -run TestOpenAPI     # after touching the spec or routes
 `/api/` route is documented, in both directions. It also catches YAML keys
 split by an unquoted `: ` or comma, so quote such descriptions.
 
-### The running deployment (this machine)
+### The dev-box deployment
 
 The server and tunnel run as **systemd user services** (lingering is enabled):
 
@@ -51,6 +51,14 @@ journalctl --user -u waserver -f
   your own shell command and kills it.
 - **Leave other tunnels alone:** another, unrelated cloudflared runs on this
   machine (a quick tunnel to :8787). Don't touch it.
+
+### The GCP deployment (vm-whatsapp-dev-01)
+
+Two numbers, one container each: `docker-compose.gcp.yml` runs `wa1` on host
+port 8081 (`data/wa1`) and `wa2` on 8082 (`data/wa2`); `.env` selects that
+file and holds `WA1_API_KEY` / `WA2_API_KEY`. All egress goes through the SQY
+VPN with a kill switch, and no Cloudflare Tunnel runs there.
+`deploy/gcp/README.md` covers the host setup, rollouts and operations.
 
 ## Secrets and personal data
 
@@ -91,7 +99,7 @@ internal/events/     event type constants, filters, and the in-memory hub for li
 internal/webhook/    dispatcher: one ordered worker per webhook, signed deliveries, persisted retries
 internal/api/        handlers per area, auth/idempotency/rate-limit middleware, pair page, docs pages, openapi.yaml
 internal/model/      JSON types shared by the API, the log payloads and the store
-deploy/              systemd units (systemd-user/ is what runs here)
+deploy/              systemd units (systemd-user/ runs on dev-box); gcp/ = GCP VM setup + runbook
 scripts/tunnel.sh    runs cloudflared with the token from .env
 ```
 

@@ -69,6 +69,9 @@ docker compose logs -f whatsapp
 below). The tunnel needs `CLOUDFLARE_TUNNEL_TOKEN` in `.env`; delete the
 `tunnel` service if you don't use one. Everything persistent lives in `./data`.
 
+To run several numbers on one host (one container each) with all traffic
+through the SQY VPN, see [`deploy/gcp/`](deploy/gcp/README.md).
+
 ### Link your phone (once)
 
 Open **`/pair?key=<API key>`** and scan the QR code from WhatsApp → Settings →
@@ -236,7 +239,7 @@ internal/events/     event types and the live (SSE-only) hub
 internal/webhook/    webhook workers (log consumers with retries)
 internal/api/        HTTP handlers, pairing page, OpenAPI spec, docs pages
 scripts/tunnel.sh    runs the Cloudflare Tunnel from .env
-deploy/              systemd units (systemd-user/ for user services)
+deploy/              systemd units (systemd-user/ for user services); gcp/ = GCP VM setup + runbook
 .claude/skills/      Claude Code skill for using the API (SKILL.md, reference.md, scripts/wa)
 CLAUDE.md            project context for Claude Code
 ```

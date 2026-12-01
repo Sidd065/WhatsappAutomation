@@ -1,0 +1,59 @@
+# vm-whatsapp-dev-01 (GCP sy-ai-caller-nonprod): two WhatsApp numbers on one
+# host. waserver links exactly ONE account per process/data dir, so each number
+# gets its own container, session, database, API key and host port:
+#
+#   wa1  ->  host port 8081   (number 1, ./data/wa1)
+#   wa2  ->  host port 8082   (number 2, ./data/wa2)
+#
+# Route each subdomain to its port (reverse proxy, load balancer or a
+# Cloudflare origin rule). No Cloudflare Tunnel runs on this host.
+#
+# Networking: the host sends ALL internet egress through the SQY VPN (full
+# tunnel + kill switch, see `sqy-vpn status`), so WhatsApp only ever sees the
+# SQY office IP. If the VPN is down, container traffic is blocked, not leaked.
+#
+# Usage (from this directory; .env points COMPOSE_FILE at this file):
+#   docker compose up -d --build     # build + (re)start both numbers
+#   docker compose ps
+#   docker compose logs -f wa1
+# Link a phone (once per number), e.g. over an SSH tunnel:
+#   ssh -L 8081:localhost:8081 -L 8082:localhost:8082 vm-whatsapp-dev-01
+#   http://localhost:8081/pair?key=<WA1_API_KEY>   (number 1)
+#   http://localhost:8082/pair?key=<WA2_API_KEY>   (number 2)
+
+x-waserver: &waserver
+  build: .
+  image: whatsapp-automation:latest
+  restart: unless-stopped
+  # Run as the host user so the bind-mounted data dirs stay owned by them.
+  user: "${WA_UID:-1000}:${WA_GID:-1000}"
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+services:
+  wa1:
+    <<: *waserver
+    container_name: wa1
+    environment:
+      WA_DATA_DIR: /data
+      WA_LISTEN_ADDR: ":8080"
+      WA_API_KEY: ${WA1_API_KEY:?set WA1_API_KEY in .env}
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./data/wa1:/data
+
+  wa2:
+    <<: *waserver
+    container_name: wa2
+    environment:
+      WA_DATA_DIR: /data
+      WA_LISTEN_ADDR: ":8080"
+      WA_API_KEY: ${WA2_API_KEY:?set WA2_API_KEY in .env}
+    ports:
+      - "8082:8080"
+    volumes:
+      - ./data/wa2:/data

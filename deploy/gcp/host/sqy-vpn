@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# sqy-vpn: status/control for the SQY VPN full tunnel on this VM.
+#   sqy-vpn status            tunnel, kill switch, routing, egress IP, containers
+#   sqy-vpn restart           reconnect the VPN
+#   sqy-vpn logs [N]          VPN + kill switch logs
+#   sqy-vpn test-killswitch   stop the VPN briefly and prove nothing leaks
+set -uo pipefail
+SERVICE=openvpn-client@sqy.service
+OFFICE_IPS="14.195.70.58 203.101.82.42 49.248.168.194"
+
+egress() { curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null; }
+
+case "${1:-status}" in
+  status)
+    echo "VPN service:   $(systemctl is-active $SERVICE)"
+    tun=$(ip -4 -br addr show dev tun0 2>/dev/null | awk '{print $3}')
+    echo "tun0:          ${tun:-DOWN}"
+    if ip -4 route show 0.0.0.0/1 | grep -q tun0; then echo "Full tunnel:   yes (0/1 + 128/1 via tun0)"; else echo "Full tunnel:   NO"; fi
+    echo "Kill switch:   $(sudo /usr/local/sbin/sqy-netguard status) (unit: $(systemctl is-active sqy-netguard.service))"
+    if ip rule | grep -q 'lookup 100'; then echo "Inbound rules: ok (replies to ens4 connections stay on ens4)"; else echo "Inbound rules: MISSING"; fi
+    ip=$(egress)
+    if [[ -z "$ip" ]]; then echo "Egress IP:     none (VPN down -> internet blocked by kill switch)"
+    elif [[ " $OFFICE_IPS " == *" $ip "* ]]; then echo "Egress IP:     $ip (SQY office, OK)"
+    else echo "Egress IP:     $ip  <-- NOT an SQY office IP!"; fi
+    if command -v docker >/dev/null; then echo; docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null; fi
+    ;;
+  restart) sudo systemctl restart $SERVICE && sleep 8 && exec "$0" status ;;
+  logs) journalctl -u $SERVICE -u sqy-netguard.service -n "${2:-50}" --no-pager ;;
+  test-killswitch)
+    echo "Stopping VPN for a few seconds..."
+    sudo systemctl stop $SERVICE; sleep 2
+    ip=$(egress)
+    if [[ -z "$ip" ]]; then echo "PASS: host has no internet egress without the VPN"; else echo "FAIL: host egress leaked as $ip"; fi
+    if docker image inspect curlimages/curl:8.11.1 >/dev/null 2>&1; then
+      cip=$(docker run --rm curlimages/curl:8.11.1 -4 -s --max-time 6 https://api.ipify.org 2>/dev/null)
+      if [[ -z "$cip" ]]; then echo "PASS: containers have no internet egress without the VPN"; else echo "FAIL: container egress leaked as $cip"; fi
+    fi
+    echo "Starting VPN again..."; sudo systemctl start $SERVICE --no-block
+    for _ in $(seq 1 30); do sleep 2; ip -4 route show 0.0.0.0/1 | grep -q tun0 && break; done
+    exec "$0" status
+    ;;
+  *) echo "Usage: sqy-vpn status|restart|logs [N]|test-killswitch" >&2; exit 2 ;;
+esac

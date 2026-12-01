@@ -1,0 +1,64 @@
+# =============================================================================
+# SquareYards SQY VPN - FULL-TUNNEL client for vm-whatsapp-dev-01 (GCP)
+#
+# Every IPv4 internet packet from this VM (host + Docker containers) leaves
+# through the SQY office (Sophos SSL VPN), so remote services such as WhatsApp
+# see the office IP instead of a GCP datacenter IP.
+#
+# Companion pieces (see /usr/local/sbin/sqy-netguard and `sqy-vpn status`):
+#  * policy routing  - replies to connections that ARRIVE on ens4 (SSH, load
+#                      balancers, published ports) go back out ens4, not tun0
+#  * kill switch     - nothing may leave ens4 except the tunnel itself, GCP
+#                      metadata/DNS, private ranges and those replies; if the
+#                      VPN drops, internet traffic is blocked, never leaked
+# Credentials: /etc/openvpn/client/sqy.auth (root, 0600)
+# =============================================================================
+client
+dev tun0
+dev-type tun
+proto udp
+nobind
+
+# Public Sophos SSL VPN endpoints (ISP1 primary, ISP2 failover)
+remote 14.195.70.58 8443 udp
+remote 203.101.82.42 8443 udp
+resolv-retry infinite
+connect-retry 5 30
+connect-timeout 15
+
+# Keys stay in memory across reconnects. No persist-tun: Sophos hands out a new
+# tunnel IP on each connect, and while tun0 is down the kill switch blocks egress.
+persist-key
+explicit-exit-notify 2
+reneg-sec 0
+
+data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC
+data-ciphers-fallback AES-128-CBC
+auth SHA256
+
+verify-x509-name "C=IN, ST=Haryana, L=Gurugram, O=Square Yards, OU=Tech, CN=Rahul, emailAddress=rahul.sharma20@squareyards.co.in"
+
+auth-user-pass /etc/openvpn/client/sqy.auth
+
+# FULL TUNNEL: the server pushes "redirect-gateway def1" (0/1 + 128/1 via tun0)
+# and we accept it. DNS stays on GCP's resolver (169.254.169.254, routed via
+# ens4 by DHCP) instead of the pushed 8.8.8.8/1.1.1.1.
+pull-filter ignore "dhcp-option"
+# Never let the server drop an idle tunnel; use our own keepalive instead.
+pull-filter ignore "inactive"
+pull-filter ignore "ping "
+pull-filter ignore "ping-restart"
+ping 20
+ping-restart 120
+
+# GCP VPC MTU is 1460: keep encapsulated packets below it (clamps TCP MSS).
+mssfix 1400 mtu
+
+# Private ranges stay on the VPC (this subnet + peered VPCs); they are never
+# internet-routable, so this does not leak anything.
+route 10.0.0.0 255.0.0.0 net_gateway
+route 172.16.0.0 255.240.0.0 net_gateway
+route 192.168.0.0 255.255.0.0 net_gateway
+
+verb 3
+

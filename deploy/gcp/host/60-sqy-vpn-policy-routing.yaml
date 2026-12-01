@@ -1,0 +1,22 @@
+# SQY VPN full tunnel: replies to connections that ARRIVE on ens4 (SSH,
+# Docker-published ports, load-balancer health checks) must leave via ens4,
+# not via tun0. Table 100 = "GCP direct". Chosen by source address (local
+# sockets) or by fwmark 0x1, which /usr/local/sbin/sqy-netguard sets on
+# connections that came in on ens4.
+network:
+  version: 2
+  ethernets:
+    ens4:
+      routes:
+        - to: default
+          via: 10.110.0.1
+          on-link: true
+          table: 100
+      routing-policy:
+        - from: 10.110.0.18
+          table: 100
+          priority: 100
+        - from: 0.0.0.0/0
+          mark: 1
+          table: 100
+          priority: 101

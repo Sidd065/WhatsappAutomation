@@ -1,0 +1,17 @@
+[Unit]
+Description=SQY VPN kill switch + inbound reply marking (no internet egress outside the VPN)
+Documentation=file:///usr/local/sbin/sqy-netguard
+DefaultDependencies=no
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target openvpn-client@sqy.service docker.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/sqy-netguard start
+ExecStop=/usr/local/sbin/sqy-netguard stop
+
+[Install]
+WantedBy=multi-user.target

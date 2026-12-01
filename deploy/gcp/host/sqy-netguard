@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# sqy-netguard: kill switch + inbound-reply marking for the SQY VPN full tunnel
+# on this VM. Started at boot by sqy-netguard.service, BEFORE networking,
+# OpenVPN and Docker, so there is no window in which traffic can leak.
+#
+# KILL SWITCH - nothing may leave the GCP NIC except:
+#   * the tunnel itself (UDP 8443 to the Sophos SSL VPN endpoints)
+#   * GCP metadata 169.254.169.254 (DNS, NTP, DHCP, guest agent) and DHCP
+#   * private ranges (this VPC + peered VPCs; never internet-routable)
+#   * replies on connections that ARRIVED on the GCP NIC (SSH, published
+#     ports, load-balancer health checks)
+#   All other traffic (= internet) must use tun0. When the VPN is down it is
+#   REJECTED instead of going out with the GCP IP. Applies to host processes
+#   (OUTPUT) and Docker containers (DOCKER-USER).
+#
+# MARKING - connections that arrive on the GCP NIC get connmark 0x1. Their
+#   reply packets get fwmark 0x1, and `ip rule fwmark 0x1 lookup 100` (netplan
+#   60-sqy-vpn-policy-routing.yaml) sends them back out the GCP NIC instead of
+#   into the tunnel. Needed for Docker-published ports, whose replies are
+#   forwarded packets, not local sockets.
+#
+# Usage: sqy-netguard start|stop|status
+set -euo pipefail
+
+WAN_IF="${WAN_IF:-ens4}"
+VPN_REMOTES=(14.195.70.58 203.101.82.42)
+VPN_PORT=8443
+MARK=0x1
+PRIVATE4=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16)
+
+ipt()  { iptables  -w 10 "$@"; }
+ipt6() { ip6tables -w 10 "$@"; }
+
+# new_chain <ipt|ipt6> <table> <chain>: create, or flush if it exists
+new_chain() { "$1" -t "$2" -N "$3" 2>/dev/null || "$1" -t "$2" -F "$3"; }
+# jump_first <ipt|ipt6> <table> <from> <to>: make sure <from> jumps to <to> first
+jump_first() {
+  while "$1" -t "$2" -D "$3" -j "$4" 2>/dev/null; do :; done
+  "$1" -t "$2" -I "$3" 1 -j "$4"
+}
+drop_chain() {  # drop_chain <ipt|ipt6> <table> <chain> <from-chain...>
+  local c=$1 t=$2 ch=$3; shift 3
+  for from in "$@"; do while "$c" -t "$t" -D "$from" -j "$ch" 2>/dev/null; do :; done; done
+  "$c" -t "$t" -F "$ch" 2>/dev/null || true
+  "$c" -t "$t" -X "$ch" 2>/dev/null || true
+}
+
+start() {
+  # ---- marking (IPv4 mangle) ----
+  new_chain ipt mangle SQY-MARK-IN
+  ipt -t mangle -A SQY-MARK-IN -i "$WAN_IF" -m conntrack --ctstate NEW -j CONNMARK --set-xmark $MARK/$MARK
+  # Restore the mark only on packets that did NOT come in on the GCP NIC
+  # (i.e. container replies): an inbound packet must keep its normal routing
+  # so it is still delivered locally / DNAT-ed to its container.
+  ipt -t mangle -A SQY-MARK-IN ! -i "$WAN_IF" -j CONNMARK --restore-mark --nfmask $MARK --ctmask $MARK
+  jump_first ipt mangle PREROUTING SQY-MARK-IN
+
+  new_chain ipt mangle SQY-MARK-OUT
+  ipt -t mangle -A SQY-MARK-OUT -j CONNMARK --restore-mark --nfmask $MARK --ctmask $MARK
+  jump_first ipt mangle OUTPUT SQY-MARK-OUT
+
+  # Adopt connections that were already open before the marking existed (e.g.
+  # the SSH session that runs this after a `stop`): anything whose original
+  # destination is this host's GCP address came in on the GCP NIC.
+  local lip
+  lip=$(ip -4 -o addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+  if [[ -n "$lip" ]] && command -v conntrack >/dev/null; then
+    conntrack -U --orig-dst "$lip" --mark $MARK/$MARK >/dev/null 2>&1 || true
+  fi
+
+  # ---- kill switch (IPv4 filter) ----
+  new_chain ipt filter SQY-KILLSWITCH
+  ipt -A SQY-KILLSWITCH ! -o "$WAN_IF" -j RETURN
+  ipt -A SQY-KILLSWITCH -m connmark --mark $MARK/$MARK -j RETURN
+  ipt -A SQY-KILLSWITCH -d 169.254.169.254 -j RETURN
+  for net in "${PRIVATE4[@]}"; do ipt -A SQY-KILLSWITCH -d "$net" -j RETURN; done
+  for r in "${VPN_REMOTES[@]}"; do ipt -A SQY-KILLSWITCH -d "$r" -p udp --dport "$VPN_PORT" -j RETURN; done
+  ipt -A SQY-KILLSWITCH -p udp --sport 68 --dport 67 -j RETURN
+  ipt -A SQY-KILLSWITCH -m limit --limit 6/min --limit-burst 10 -j LOG --log-prefix "sqy-killswitch: " --log-level 4
+  ipt -A SQY-KILLSWITCH -j REJECT --reject-with icmp-admin-prohibited
+  jump_first ipt filter OUTPUT SQY-KILLSWITCH
+  ipt -N DOCKER-USER 2>/dev/null || true          # Docker keeps an existing DOCKER-USER
+  jump_first ipt filter DOCKER-USER SQY-KILLSWITCH
+
+  # ---- kill switch (IPv6): the subnet is IPv4-only; block any v6 egress anyway ----
+  new_chain ipt6 filter SQY-KILLSWITCH
+  ipt6 -A SQY-KILLSWITCH ! -o "$WAN_IF" -j RETURN
+  ipt6 -A SQY-KILLSWITCH -d fe80::/10 -j RETURN
+  ipt6 -A SQY-KILLSWITCH -d ff00::/8 -j RETURN
+  ipt6 -A SQY-KILLSWITCH -j REJECT
+  jump_first ipt6 filter OUTPUT SQY-KILLSWITCH
+  ipt6 -N DOCKER-USER 2>/dev/null || true
+  jump_first ipt6 filter DOCKER-USER SQY-KILLSWITCH
+
+  echo "sqy-netguard: kill switch + inbound marking active on $WAN_IF"
+}
+
+stop() {
+  drop_chain ipt  filter SQY-KILLSWITCH OUTPUT DOCKER-USER
+  drop_chain ipt6 filter SQY-KILLSWITCH OUTPUT DOCKER-USER
+  drop_chain ipt  mangle SQY-MARK-IN PREROUTING
+  drop_chain ipt  mangle SQY-MARK-OUT OUTPUT
+  echo "sqy-netguard: REMOVED - internet egress is no longer forced through the VPN"
+}
+
+status() {
+  local ok=1
+  ipt -C OUTPUT -j SQY-KILLSWITCH 2>/dev/null || ok=0
+  ipt -C DOCKER-USER -j SQY-KILLSWITCH 2>/dev/null || ok=0
+  ipt -t mangle -C PREROUTING -j SQY-MARK-IN 2>/dev/null || ok=0
+  ipt -t mangle -C OUTPUT -j SQY-MARK-OUT 2>/dev/null || ok=0
+  if [[ $ok == 1 ]]; then echo "active"; else echo "INACTIVE"; return 3; fi
+}
+
+case "${1:-status}" in
+  start) start ;;
+  stop) stop ;;
+  status) status ;;
+  *) echo "Usage: $0 start|stop|status" >&2; exit 2 ;;
+esac
